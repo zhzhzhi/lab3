@@ -9,7 +9,7 @@ from app.common.pagination import normalize_page, normalize_per_page
 from app.enums import ItemStatus, ReservationStatus, Role, UserStatus
 from app.extensions import db, login_manager
 from app.models import Item, Reservation, User
-from tests.helpers import make_category, make_item, make_user
+from tests.helpers import make_category, make_item, make_user, request_id
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
 
@@ -222,7 +222,7 @@ def test_reservation_route_error_branches(client, app):
     draft = make_item(item.seller, item.category, status=ItemStatus.DRAFT.value)
     db.session.commit()
     response = client.post(
-        f"/reservations/item/{draft.id}", data={"request_id": "req-bad"}
+        f"/reservations/item/{draft.id}", data={"request_id": "not-a-uuid"}
     )
     assert response.status_code == 302
 
@@ -236,7 +236,7 @@ def _reserve(client, app, item):
     from app.reservations.services import create_reservation
 
     buyer = User.query.filter_by(account="buyer").one()
-    return create_reservation(buyer, item.id, "req-route-a")
+    return create_reservation(buyer, item.id, request_id())
 
 
 def test_reservation_cancel_and_complete_routes(client, app):
@@ -271,7 +271,7 @@ def _reserve_more(seller, item):
 
     buyer = make_user("buyer2")
     db.session.commit()
-    return create_reservation(buyer, item.id, "req-route-b")
+    return create_reservation(buyer, item.id, request_id())
 
 
 def test_admin_arbitration_route(client, app):

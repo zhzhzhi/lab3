@@ -50,13 +50,14 @@ def test_report_reason_length_is_validated(app):
     assert "5–500" in excinfo.value.message
 
 
-def test_duplicate_pending_report_is_rejected(app):
+def test_duplicate_pending_report_returns_original(app):
     _, reporter, _, item = _setup()
-    submit_report(reporter, item.id, "商品实物与描述严重不符")
+    first = submit_report(reporter, item.id, "商品实物与描述严重不符")
 
-    with pytest.raises(BusinessError) as excinfo:
-        submit_report(reporter, item.id, "同一商品再举报一次")
-    assert "已提交过" in excinfo.value.message
+    second = submit_report(reporter, item.id, "同一商品再举报一次")
+
+    assert second.id == first.id
+    assert Report.query.count() == 1
 
 
 def test_report_only_visible_items(app):
@@ -171,3 +172,31 @@ def test_report_route_renders_validation_error(client, app):
     response = client.post(f"/reports/item/{item.id}", data={"reason": "短"})
     assert response.status_code == 400
     assert "5–500" in response.get_data(as_text=True)
+
+
+def test_accept_report_cancels_pending_reservation(app):
+    from app.reservations.services import create_reservation
+    from tests.helpers import request_id
+
+    seller, reporter, admin, item = _setup()
+    reservation, _ = create_reservation(reporter, item.id, request_id())
+    report = submit_report(reporter, item.id, "商品实物与描述严重不符")
+
+    handle_report(admin, report.id, accepted=True, note="核实属实")
+
+    assert reservation.status == "cancelled"
+    assert reservation.cancel_reason == "管理员下架违规商品，预约自动取消"
+    assert db.session.get(Item, item.id).status == ItemStatus.OFF_SHELF.value
+
+
+def test_confirmed_item_cannot_be_reported(app):
+    from app.reservations.services import create_reservation, seller_confirm
+    from tests.helpers import request_id
+
+    seller, reporter, _, item = _setup()
+    reservation, _ = create_reservation(reporter, item.id, request_id())
+    seller_confirm(seller, reservation.id)
+
+    with pytest.raises(BusinessError) as excinfo:
+        submit_report(reporter, item.id, "商品实物与描述严重不符")
+    assert "不可举报" in excinfo.value.message

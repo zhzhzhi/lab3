@@ -1,9 +1,16 @@
 """Small factories for tests."""
 
+import uuid
+
 from app.common.clock import utcnow
 from app.enums import ItemStatus, Role, UserStatus
 from app.extensions import db
 from app.models import Category, Item, ItemImage, User
+
+
+def request_id() -> str:
+    """Return a fresh canonical UUID v4, as the client is required to send."""
+    return str(uuid.uuid4())
 
 
 def make_user(

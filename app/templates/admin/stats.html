@@ -75,6 +75,23 @@
 </div>
 
 <div class="card panel mt-16">
+  <h3 class="section-title">分类商品数量</h3>
+  {% set max_category = stats.categories | map(attribute='count') | max if stats.categories else 0 %}
+  <div class="grid-2">
+    {% for category in stats.categories %}
+      {% set width = (category.count * 100 / max_category) if max_category else 0 %}
+      <div>
+        <div class="row-between small">
+          <span>{{ category.name }}</span>
+          <span class="muted">{{ category.count }} 件</span>
+        </div>
+        <div class="bar"><span style="width: {{ "%.1f"|format(width) }}%;"></span></div>
+      </div>
+    {% endfor %}
+  </div>
+</div>
+
+<div class="card panel mt-16">
   <h3 class="section-title">最近 7 天趋势</h3>
   <table class="table">
     <thead>

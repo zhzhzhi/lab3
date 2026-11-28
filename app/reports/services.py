@@ -7,15 +7,13 @@ from sqlalchemy import func
 from ..common.audit import record_log
 from ..common.clock import clock
 from ..common.errors import BusinessError
-from ..enums import ItemStatus, ReportStatus, Role
+from ..enums import ItemStatus, ReportStatus, ReservationStatus, Role
 from ..extensions import db
 from ..models import Item, Report
 
 REPORTABLE_STATUSES = (
     ItemStatus.PUBLISHED.value,
     ItemStatus.RESERVED.value,
-    ItemStatus.CONFIRMED.value,
-    ItemStatus.COMPLETED.value,
 )
 
 MIN_REASON_LENGTH = 5
@@ -49,11 +47,8 @@ def submit_report(reporter, item_id: int, reason: str) -> Report:
         status=ReportStatus.PENDING.value,
     ).first()
     if duplicated is not None:
-        raise BusinessError(
-            "你已提交过该商品的举报，请等待管理员处理。",
-            current_state="待处理",
-            next_step="在管理员处理前无需重复提交。",
-        )
+        # REQ-013: the same pending report is returned instead of duplicated.
+        return duplicated
 
     report = Report(
         reporter_id=reporter.id,
@@ -129,12 +124,20 @@ def handle_report(admin, report_id: int, accepted: bool, note: str = "") -> Repo
 
 
 def _take_down(item: Item, reason: str) -> None:
-    """Force a reported item off the shelf (active reservations stay for arbitration)."""
-    if item.status == ItemStatus.OFF_SHELF.value:
-        item.off_shelf_reason = reason[:200]
-        return
+    """Force a reported item off the shelf.
+
+    REQ-012: a pending reservation is cancelled together with the take-down,
+    while a confirmed reservation stays confirmed for later arbitration.
+    """
     if item.status == ItemStatus.COMPLETED.value:
         return
+    if item.status == ItemStatus.RESERVED.value:
+        for reservation in item.reservations.filter_by(
+            status=ReservationStatus.PENDING.value
+        ):
+            reservation.status = ReservationStatus.CANCELLED.value
+            reservation.cancel_reason = "管理员下架违规商品，预约自动取消"
+            reservation.version += 1
     item.status = ItemStatus.OFF_SHELF.value
     item.off_shelf_reason = reason[:200]
     item.version += 1

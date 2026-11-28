@@ -158,3 +158,29 @@ def test_disable_user_route(client, app):
 
     client.post(f"/admin/users/{buyer.id}/enable")
     assert db.session.get(User, buyer.id).status == UserStatus.ACTIVE.value
+
+
+def test_disable_user_cascades_content(app):
+    from app.models import Item, Reservation
+    from app.reservations.services import create_reservation, seller_confirm
+    from tests.helpers import request_id
+
+    admin, buyer, seller = _accounts()
+    category = make_category()
+    first = make_item(seller, category, name="商品一")
+    reservation, _ = create_reservation(buyer, first.id, request_id())
+
+    set_user_status(admin, buyer.id, disabled=True)
+
+    assert db.session.get(Reservation, reservation.id).status == "cancelled"
+    assert db.session.get(Item, first.id).status == ItemStatus.PUBLISHED.value
+
+    set_user_status(admin, buyer.id, disabled=False)
+    second = make_item(seller, category, name="商品二")
+    confirmed, _ = create_reservation(buyer, second.id, request_id())
+    seller_confirm(seller, confirmed.id)
+
+    set_user_status(admin, seller.id, disabled=True)
+
+    assert db.session.get(Item, second.id).status == ItemStatus.OFF_SHELF.value
+    assert db.session.get(Reservation, confirmed.id).status == "confirmed"

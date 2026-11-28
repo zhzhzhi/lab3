@@ -33,8 +33,7 @@ from ..extensions import db
 from ..models import IdempotencyRecord, Item, Reservation
 
 CREATE_ACTION = "create_reservation"
-REQUEST_ID_MIN = 8
-REQUEST_ID_MAX = 64
+RECORD_RETENTION_DAYS = 7
 
 
 def _expire_hours() -> int:
@@ -99,15 +98,25 @@ def expire_overdue(now=None) -> int:
 
 
 def _normalize_request_id(raw: str | None) -> str:
+    """Validate the client request id as a canonical UUID v4 (36 characters)."""
     value = (raw or "").strip()
     if not value:
-        return uuid.uuid4().hex
-    if not REQUEST_ID_MIN <= len(value) <= REQUEST_ID_MAX:
+        return str(uuid.uuid4())
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError as exc:
         raise BusinessError(
-            "请求编号不合法。",
+            "请求编号格式不正确。",
+            current_state="不是合法的 UUID",
+            next_step="刷新页面后重新提交预约。",
+        ) from exc
+    if parsed.version != 4 or str(parsed) != value.lower():
+        raise BusinessError(
+            "请求编号必须是 UUID v4。",
+            current_state="编号版本或格式不符",
             next_step="刷新页面后重新提交预约。",
         )
-    return value
+    return str(parsed)
 
 
 def _find_idempotent_record(
@@ -133,9 +142,8 @@ def _replay(record: IdempotencyRecord) -> Reservation:
 
 
 def _purge_stale_records() -> None:
-    """Drop request ids older than the idempotency window (default 24h)."""
-    hours = int(current_app.config["IDEMPOTENCY_WINDOW_HOURS"])
-    cutoff = clock.now() - timedelta(hours=hours)
+    """Drop records that are far past the idempotency window (kept 7 days)."""
+    cutoff = clock.now() - timedelta(days=RECORD_RETENTION_DAYS)
     IdempotencyRecord.query.filter(IdempotencyRecord.created_at < cutoff).delete(
         synchronize_session=False
     )
@@ -156,6 +164,13 @@ def create_reservation(buyer, item_id: int, request_id: str | None = None):
     _purge_stale_records()
     record = _find_idempotent_record(buyer.id, item_id, request_id)
     if record is not None:
+        window = timedelta(hours=int(current_app.config["IDEMPOTENCY_WINDOW_HOURS"]))
+        if clock.now() - record.created_at > window:
+            raise BusinessError(
+                "请求编号已过期，不能重复使用。",
+                current_state="距首次提交已超过 24 小时",
+                next_step="刷新页面生成新的请求编号后重新预约。",
+            )
         return _replay(record), True
 
     expire_overdue()
@@ -249,11 +264,13 @@ def seller_cancel(seller, reservation_id: int, reason: str = "") -> Reservation:
     reservation = _load_reservation(reservation_id)
     if reservation.item.seller_id != seller.id:
         raise BusinessError("只能处理自己商品的预约。", status_code=403)
-    _require_status(
-        reservation,
-        (ReservationStatus.PENDING.value, ReservationStatus.CONFIRMED.value),
-        "取消预约",
-    )
+    if reservation.status == ReservationStatus.CONFIRMED.value:
+        raise BusinessError(
+            "已确认的预约不能由卖家自行取消。",
+            current_state=reservation.status_label,
+            next_step="请联系管理员进行仲裁处理。",
+        )
+    _require_status(reservation, (ReservationStatus.PENDING.value,), "取消预约")
     reason = (reason or "卖家取消").strip()[:200]
     reservation.status = ReservationStatus.CANCELLED.value
     reservation.cancel_reason = reason
@@ -275,11 +292,13 @@ def buyer_cancel(buyer, reservation_id: int, reason: str = "") -> Reservation:
     reservation = _load_reservation(reservation_id)
     if reservation.buyer_id != buyer.id:
         raise BusinessError("只能取消自己的预约。", status_code=403)
-    _require_status(
-        reservation,
-        (ReservationStatus.PENDING.value, ReservationStatus.CONFIRMED.value),
-        "取消预约",
-    )
+    if reservation.status == ReservationStatus.CONFIRMED.value:
+        raise BusinessError(
+            "已确认的预约不能由买家自行取消。",
+            current_state=reservation.status_label,
+            next_step="请联系管理员进行仲裁处理。",
+        )
+    _require_status(reservation, (ReservationStatus.PENDING.value,), "取消预约")
     reason = (reason or "买家取消").strip()[:200]
     reservation.status = ReservationStatus.CANCELLED.value
     reservation.cancel_reason = reason
@@ -301,6 +320,12 @@ def buyer_complete(buyer, reservation_id: int) -> Reservation:
     if reservation.buyer_id != buyer.id:
         raise BusinessError("只能确认自己的预约。", status_code=403)
     _require_status(reservation, (ReservationStatus.CONFIRMED.value,), "确认交易完成")
+    if reservation.item.status != ItemStatus.CONFIRMED.value:
+        raise BusinessError(
+            "商品已被下架，当前不能确认完成。",
+            current_state=reservation.item.status_label,
+            next_step="请联系管理员仲裁处理。",
+        )
     reservation.status = ReservationStatus.COMPLETED.value
     reservation.completed_at = clock.now()
     reservation.version += 1

@@ -35,7 +35,7 @@ def detail(item_id: int):
     return render_template(
         "market/detail.html",
         item=item,
-        request_id=uuid.uuid4().hex,
+        request_id=str(uuid.uuid4()),
         contact_visible=contact_visible_to(viewer, item),
         active_reservation=active_reservation(item.id),
     )

@@ -21,7 +21,7 @@ from ..enums import (
     UserStatus,
 )
 from ..extensions import db
-from ..models import Item, OperationLog, Report, Reservation, User
+from ..models import Category, Item, OperationLog, Report, Reservation, User
 
 ROLE_VALUES = {role.value for role in Role}
 USER_STATUS_VALUES = {status.value for status in UserStatus}
@@ -51,6 +51,48 @@ def _target_user(user_id: int) -> User:
     return user
 
 
+def _cancel_pending(reservation, reason: str) -> None:
+    reservation.status = ReservationStatus.CANCELLED.value
+    reservation.cancel_reason = reason[:200]
+    reservation.version += 1
+    if reservation.item.status == ItemStatus.RESERVED.value:
+        reservation.item.status = ItemStatus.PUBLISHED.value
+        reservation.item.version += 1
+
+
+def _suspend_user_content(user: User, reason: str) -> None:
+    """REQ-014: take down the user's active items and release pending reservations."""
+    reason = reason or "账号被管理员禁用"
+
+    pending_as_buyer = Reservation.query.filter(
+        Reservation.buyer_id == user.id,
+        Reservation.status == ReservationStatus.PENDING.value,
+    ).all()
+    for reservation in pending_as_buyer:
+        _cancel_pending(reservation, f"{reason}，预约自动取消")
+
+    active_items = Item.query.filter(
+        Item.seller_id == user.id,
+        Item.status.in_(
+            (
+                ItemStatus.PUBLISHED.value,
+                ItemStatus.RESERVED.value,
+                ItemStatus.CONFIRMED.value,
+            )
+        ),
+    ).all()
+    for item in active_items:
+        if item.status == ItemStatus.RESERVED.value:
+            for reservation in item.reservations.filter_by(
+                status=ReservationStatus.PENDING.value
+            ):
+                _cancel_pending(reservation, f"{reason}，预约自动取消")
+        # A confirmed reservation stays confirmed until arbitration (REQ-012).
+        item.status = ItemStatus.OFF_SHELF.value
+        item.off_shelf_reason = f"{reason}，商品自动下架"[:200]
+        item.version += 1
+
+
 def set_user_status(admin, user_id: int, disabled: bool, reason: str = "") -> User:
     if not admin.has_role(Role.ADMIN):
         raise BusinessError("只有管理员可以管理用户。", status_code=403)
@@ -61,7 +103,9 @@ def set_user_status(admin, user_id: int, disabled: bool, reason: str = "") -> Us
         raise BusinessError("不能禁用管理员账号。", current_state=user.status_label)
 
     user.status = UserStatus.DISABLED.value if disabled else UserStatus.ACTIVE.value
-    if not disabled:
+    if disabled:
+        _suspend_user_content(user, (reason or "").strip())
+    else:
         user.failed_attempts = 0
         user.locked_until = None
     reason = (reason or "").strip()[:200]
@@ -159,6 +203,18 @@ def _user_counts() -> dict[str, int]:
     }
 
 
+def _category_counts() -> list[dict]:
+    """Item count per category, including empty categories."""
+    rows = (
+        db.session.query(Category.name, func.count(Item.id))
+        .outerjoin(Item, Item.category_id == Category.id)
+        .group_by(Category.id, Category.name, Category.sort_order)
+        .order_by(Category.sort_order.asc(), Category.id.asc())
+        .all()
+    )
+    return [{"name": name, "count": count} for name, count in rows]
+
+
 def _recent_days(days: int = 7) -> list[dict]:
     """Daily counts for items created, reservations created and deals completed."""
     today = clock.now().date()
@@ -236,6 +292,7 @@ def dashboard_stats() -> dict:
             },
             "labels": REPORT_STATUS_LABELS,
         },
+        "categories": _category_counts(),
         "users": _user_counts(),
         "recent": _recent_days(),
         "pending_review": Item.query.filter_by(status=ItemStatus.PENDING.value).count(),

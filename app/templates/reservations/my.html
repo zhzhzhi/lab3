@@ -70,10 +70,7 @@
                   <form method="post" action="{{ url_for('reservations.complete', reservation_id=reservation.id) }}">
                     <button class="btn btn-primary btn-sm" type="submit">确认完成</button>
                   </form>
-                  <form method="post" action="{{ url_for('reservations.cancel', reservation_id=reservation.id) }}">
-                    <input type="hidden" name="reason" value="买家取消">
-                    <button class="btn btn-ghost btn-sm" type="submit">取消</button>
-                  </form>
+                  <span class="tiny muted">如需取消请联系管理员仲裁</span>
                 {% else %}
                   <a class="btn btn-soft btn-sm" href="{{ url_for('market.detail', item_id=reservation.item_id) }}">查看商品</a>
                 {% endif %}

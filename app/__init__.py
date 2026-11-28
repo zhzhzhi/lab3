@@ -32,6 +32,7 @@ def create_app(config_object: type[Config] | None = None) -> Flask:
     register_blueprints(app)
     register_error_handlers(app)
     register_cli(app)
+    register_session_guard(app)
 
     @app.get("/health")
     def health():
@@ -64,6 +65,20 @@ def register_blueprints(app: Flask) -> None:
     app.register_blueprint(reports_bp)
     app.register_blueprint(admin_reports_bp)
     app.register_blueprint(admin_bp)
+
+
+def register_session_guard(app: Flask) -> None:
+    """Log out users whose account was disabled while their session was open."""
+
+    from flask_login import current_user, logout_user
+
+    @app.before_request
+    def block_disabled_users():
+        if current_user.is_authenticated and not current_user.is_active:
+            logout_user()
+            flash("账号已被禁用，请联系管理员。", "error")
+            return redirect(url_for("auth.login"))
+        return None
 
 
 def register_error_handlers(app: Flask) -> None:

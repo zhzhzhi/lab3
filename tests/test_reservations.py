@@ -18,7 +18,7 @@ from app.reservations.services import (
     seller_cancel,
     seller_confirm,
 )
-from tests.helpers import make_category, make_item, make_user
+from tests.helpers import make_category, make_item, make_user, request_id
 
 
 def _marketplace():
@@ -37,7 +37,7 @@ def _login(client, account, password="password123"):
 def test_create_reservation_locks_item(app):
     seller, buyer, _, item = _marketplace()
 
-    reservation, replayed = create_reservation(buyer, item.id, "req-000001")
+    reservation, replayed = create_reservation(buyer, item.id, request_id())
 
     assert replayed is False
     assert reservation.status == ReservationStatus.PENDING.value
@@ -51,7 +51,7 @@ def test_create_reservation_requires_buyer_role(app):
     db.session.commit()
 
     with pytest.raises(BusinessError):
-        create_reservation(admin, item.id, "req-000002")
+        create_reservation(admin, item.id, request_id())
     assert db.session.get(Item, item.id).status == ItemStatus.PUBLISHED.value
 
 
@@ -61,20 +61,20 @@ def test_cannot_reserve_own_or_unpublished_item(app):
     assert Role.BUYER.value in seller_roles
 
     with pytest.raises(BusinessError) as own:
-        create_reservation(seller, item.id, "req-000003")
+        create_reservation(seller, item.id, request_id())
     assert "自己" in own.value.message
 
     draft = make_item(seller, item.category, status=ItemStatus.DRAFT.value)
     with pytest.raises(BusinessError):
-        create_reservation(buyer, draft.id, "req-000004")
+        create_reservation(buyer, draft.id, request_id())
 
 
 def test_second_buyer_cannot_take_reserved_item(app):
     _, buyer, other, item = _marketplace()
-    create_reservation(buyer, item.id, "req-000005")
+    create_reservation(buyer, item.id, request_id())
 
     with pytest.raises(BusinessError) as excinfo:
-        create_reservation(other, item.id, "req-000006")
+        create_reservation(other, item.id, request_id())
     assert "不可预约" in excinfo.value.message
     assert Reservation.query.count() == 1
 
@@ -82,8 +82,9 @@ def test_second_buyer_cannot_take_reserved_item(app):
 def test_duplicate_request_id_is_idempotent(app):
     _, buyer, _, item = _marketplace()
 
-    first, _ = create_reservation(buyer, item.id, "req-000007")
-    second, replayed = create_reservation(buyer, item.id, "req-000007")
+    rid = request_id()
+    first, _ = create_reservation(buyer, item.id, rid)
+    second, replayed = create_reservation(buyer, item.id, rid)
 
     assert replayed is True
     assert second.id == first.id
@@ -92,7 +93,7 @@ def test_duplicate_request_id_is_idempotent(app):
 
 def test_seller_confirm_moves_item_to_confirmed(app):
     seller, buyer, _, item = _marketplace()
-    reservation, _ = create_reservation(buyer, item.id, "req-000008")
+    reservation, _ = create_reservation(buyer, item.id, request_id())
 
     seller_confirm(seller, reservation.id)
 
@@ -117,29 +118,57 @@ def test_concurrent_reservation_conflict_is_reported(app):
     db.session.commit()
 
     with pytest.raises(BusinessError) as excinfo:
-        create_reservation(buyer, item.id, "race-second")
+        create_reservation(buyer, item.id, request_id())
     assert "其他买家" in excinfo.value.message
 
 
-def test_idempotency_window_purges_old_records(app):
+def test_request_id_expires_after_24_hours(app):
     _, buyer, _, item = _marketplace()
-    first, _ = create_reservation(buyer, item.id, "req-stale")
+    rid = request_id()
+    first, _ = create_reservation(buyer, item.id, rid)
     buyer_cancel(buyer, first.id)
 
     record = IdempotencyRecord.query.one()
     record.created_at = utcnow() - timedelta(hours=25)
     db.session.commit()
 
-    second, replayed = create_reservation(buyer, item.id, "req-stale")
+    with pytest.raises(BusinessError) as excinfo:
+        create_reservation(buyer, item.id, rid)
+    assert "过期" in excinfo.value.message
 
+    second, replayed = create_reservation(buyer, item.id, request_id())
     assert replayed is False
     assert second.id != first.id
-    assert IdempotencyRecord.query.count() == 1
+
+
+def test_invalid_request_id_is_rejected(app):
+    _, buyer, _, item = _marketplace()
+
+    with pytest.raises(BusinessError) as not_uuid:
+        create_reservation(buyer, item.id, "not-a-uuid")
+    assert "格式" in not_uuid.value.message
+
+    with pytest.raises(BusinessError):
+        create_reservation(buyer, item.id, "11111111-1111-1111-8111-111111111111")
+
+
+def test_cannot_cancel_after_confirmation(app):
+    seller, buyer, _, item = _marketplace()
+    reservation, _ = create_reservation(buyer, item.id, request_id())
+    seller_confirm(seller, reservation.id)
+
+    with pytest.raises(BusinessError) as buyer_error:
+        buyer_cancel(buyer, reservation.id)
+    assert "仲裁" in str(buyer_error.value)
+
+    with pytest.raises(BusinessError) as seller_error:
+        seller_cancel(seller, reservation.id)
+    assert "仲裁" in str(seller_error.value)
 
 
 def test_only_item_seller_can_confirm(app):
     seller, buyer, other, item = _marketplace()
-    reservation, _ = create_reservation(buyer, item.id, "req-000009")
+    reservation, _ = create_reservation(buyer, item.id, request_id())
 
     with pytest.raises(BusinessError) as excinfo:
         seller_confirm(other, reservation.id)
@@ -148,7 +177,7 @@ def test_only_item_seller_can_confirm(app):
 
 def test_seller_cancel_puts_item_back_on_sale(app):
     seller, buyer, _, item = _marketplace()
-    reservation, _ = create_reservation(buyer, item.id, "req-000010")
+    reservation, _ = create_reservation(buyer, item.id, request_id())
 
     seller_cancel(seller, reservation.id, "商品已卖出")
 
@@ -159,7 +188,7 @@ def test_seller_cancel_puts_item_back_on_sale(app):
 
 def test_buyer_cancel_puts_item_back_on_sale(app):
     _, buyer, _, item = _marketplace()
-    reservation, _ = create_reservation(buyer, item.id, "req-000011")
+    reservation, _ = create_reservation(buyer, item.id, request_id())
 
     buyer_cancel(buyer, reservation.id, "不想要了")
 
@@ -169,7 +198,7 @@ def test_buyer_cancel_puts_item_back_on_sale(app):
 
 def test_buyer_complete_requires_confirmation(app):
     seller, buyer, _, item = _marketplace()
-    reservation, _ = create_reservation(buyer, item.id, "req-000012")
+    reservation, _ = create_reservation(buyer, item.id, request_id())
 
     with pytest.raises(BusinessError):
         buyer_complete(buyer, reservation.id)
@@ -182,9 +211,22 @@ def test_buyer_complete_requires_confirmation(app):
     assert db.session.get(Item, item.id).status == ItemStatus.COMPLETED.value
 
 
+def test_buyer_cannot_complete_when_item_taken_down(app):
+    seller, buyer, _, item = _marketplace()
+    reservation, _ = create_reservation(buyer, item.id, request_id())
+    seller_confirm(seller, reservation.id)
+
+    item.status = ItemStatus.OFF_SHELF.value
+    db.session.commit()
+
+    with pytest.raises(BusinessError) as excinfo:
+        buyer_complete(buyer, reservation.id)
+    assert "仲裁" in str(excinfo.value)
+
+
 def test_pending_reservation_expires_after_48_hours(app):
     _, buyer, _, item = _marketplace()
-    reservation, _ = create_reservation(buyer, item.id, "req-000013")
+    reservation, _ = create_reservation(buyer, item.id, request_id())
 
     reservation.expires_at = utcnow() - timedelta(minutes=1)
     db.session.commit()
@@ -196,7 +238,7 @@ def test_pending_reservation_expires_after_48_hours(app):
 
 def test_confirm_after_deadline_expires_instead(app):
     seller, buyer, _, item = _marketplace()
-    reservation, _ = create_reservation(buyer, item.id, "req-000014")
+    reservation, _ = create_reservation(buyer, item.id, request_id())
     reservation.expires_at = utcnow() - timedelta(hours=1)
     db.session.commit()
 
@@ -210,7 +252,7 @@ def test_admin_arbitration(app):
     seller, buyer, _, item = _marketplace()
     admin = make_user("admin", roles=[Role.ADMIN.value])
     db.session.commit()
-    reservation, _ = create_reservation(buyer, item.id, "req-000015")
+    reservation, _ = create_reservation(buyer, item.id, request_id())
     seller_confirm(seller, reservation.id)
 
     arbitrate(admin, reservation.id, "completed", "双方确认已交付")
@@ -221,7 +263,7 @@ def test_admin_arbitration(app):
 
 def test_non_admin_cannot_arbitrate(app):
     seller, buyer, _, item = _marketplace()
-    reservation, _ = create_reservation(buyer, item.id, "req-000016")
+    reservation, _ = create_reservation(buyer, item.id, request_id())
     seller_confirm(seller, reservation.id)
 
     with pytest.raises(BusinessError) as excinfo:
@@ -234,7 +276,7 @@ def test_reserve_route_creates_one_reservation(client, app):
 
     _login(client, "buyer")
     response = client.post(
-        f"/reservations/item/{item.id}", data={"request_id": "req-route-1"}
+        f"/reservations/item/{item.id}", data={"request_id": request_id()}
     )
     assert response.status_code == 302
 
@@ -246,9 +288,10 @@ def test_reserve_route_creates_one_reservation(client, app):
 def test_reserve_route_deduplicates_double_submit(client, app):
     _, _, _, item = _marketplace()
     _login(client, "buyer")
+    rid = request_id()
 
     for _ in range(2):
-        client.post(f"/reservations/item/{item.id}", data={"request_id": "req-route-2"})
+        client.post(f"/reservations/item/{item.id}", data={"request_id": rid})
 
     assert Reservation.query.count() == 1
 
@@ -257,7 +300,7 @@ def test_reservation_pages_render(client, app):
     seller, buyer, _, item = _marketplace()
     admin = make_user("admin", roles=[Role.ADMIN.value])
     db.session.commit()
-    reservation, _ = create_reservation(buyer, item.id, "req-000017")
+    reservation, _ = create_reservation(buyer, item.id, request_id())
     seller_confirm(seller, reservation.id)
 
     _login(client, "buyer")
@@ -276,7 +319,7 @@ def test_reservation_pages_render(client, app):
 
 def test_seller_page_lists_pending_reservation(client, app):
     seller, buyer, _, item = _marketplace()
-    create_reservation(buyer, item.id, "req-000018")
+    create_reservation(buyer, item.id, request_id())
 
     _login(client, "seller")
     body = client.get("/seller/reservations/").get_data(as_text=True)
@@ -288,7 +331,7 @@ def test_seller_page_lists_pending_reservation(client, app):
 
 def test_confirm_route_moves_state(client, app):
     seller, buyer, _, item = _marketplace()
-    reservation, _ = create_reservation(buyer, item.id, "req-000019")
+    reservation, _ = create_reservation(buyer, item.id, request_id())
 
     _login(client, "seller")
     client.post(f"/seller/reservations/{reservation.id}/confirm")
@@ -305,7 +348,7 @@ def test_contact_visible_only_after_confirmation(client, app):
     assert "确认预约后可见" in body
     assert "confirmed-only" not in body
 
-    reservation, _ = create_reservation(buyer, item.id, "req-000020")
+    reservation, _ = create_reservation(buyer, item.id, request_id())
     seller_confirm(seller, reservation.id)
     body = client.get(f"/market/{item.id}").get_data(as_text=True)
     assert item.contact in body
